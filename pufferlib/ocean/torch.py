@@ -12,6 +12,7 @@ from pufferlib.models import Convolutional as Conv  # noqa: F401
 Recurrent = pufferlib.models.LSTMWrapper
 RecurrentSequence = pufferlib.models.LSTMSequenceWrapper
 TransformerSequence = pufferlib.models.TransformerSequenceWrapper
+MoETransformer = pufferlib.models.MoETransformer
 
 
 class Drive(nn.Module):

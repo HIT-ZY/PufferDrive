@@ -98,16 +98,18 @@ def parse_args(argv=None):
     parser.add_argument("--config", type=Path, default=ROOT / "pufferlib/config/ocean/drive.ini",
                         help="Training INI (architecture and driving reward/goal settings)")
     model_group = parser.add_mutually_exclusive_group()
-    model_group.add_argument("--model-type", choices=("mlp", "lstm", "lstm_seq", "transformer"), default=None,
-                            help="Drive architecture: MLP, stateful LSTM, window LSTM or Transformer")
+    model_group.add_argument("--model-type", choices=("mlp", "lstm", "lstm_seq", "transformer", "moe_transformer"),
+                             help="Drive architecture for the checkpoint")
     parser.add_argument("--sequence-length", type=positive_int, default=None,
-                        help="Sequence observation window; must match training (INI default: 32)")
+                        help="Observation window in frames (Drive default: 8); use the value from training")
     parser.add_argument("--sequence-chunks", type=nonnegative_int, default=None,
                         help="Sequence chunks per inference batch: 0=automatic, 1=one batch; may differ from training")
     for name in ("num_layers", "num_heads", "dim_feedforward"):
         parser.add_argument(f"--transformer.{name.replace('_', '-')}",
                             dest=f"transformer_{name}", type=positive_int, default=None,
                             help="Transformer architecture override; must match training (defaults from INI)")
+    parser.add_argument("--moe.num-experts", dest="moe_num_experts", type=positive_int,
+                        help="Number of experts per MoE Transformer layer (default from INI)")
     model_group.add_argument("--rnn-name", choices=("None", "Recurrent"), default=None,
                         help="Override the INI's rnn_name: None disables recurrence, Recurrent enables LSTM")
     options = parser.parse_args(argv)
@@ -545,10 +547,12 @@ def evaluate(options, config, report):
             "Recompute each past-observation window; no cross-call recurrent state or KV cache. "
             "Repeat first frame on the left; reset each agent's history on done/truncated "
             "and all histories on environment reset or map change.")
-    if config.get("model_type") == "transformer":
+    if config.get("model_type") in ("transformer", "moe_transformer"):
         report["settings"]["transformer"] = dict(config["train"]["transformer"])
         report["settings"]["attention"] = "bidirectional within the past/current window; no padding mask"
         report["settings"]["lstm_reset"] = None
+    if config.get("model_type") == "moe_transformer":
+        report["settings"]["moe"] = dict(config["train"]["moe"])
     for mode in STAGES:
         status = report["stages"][mode]
         if mode not in options.stages:
@@ -718,8 +722,10 @@ def main(argv=None):
             value = getattr(options, f"transformer_{name}")
             if value is not None:
                 config.setdefault("transformer", {})[name] = value
+        if options.moe_num_experts is not None:
+            config.setdefault("moe", {})["num_experts"] = options.moe_num_experts
         if (options.model_type is not None or config.get("model_type") is not None
-                or config["rnn_name"] in ("RecurrentSequence", "TransformerSequence")):
+                or config["rnn_name"] in ("RecurrentSequence", "TransformerSequence", "MoETransformer")):
             from pufferlib.model_config import apply_model_type
             apply_model_type(config, options.model_type)
         if options.rnn_name is not None:

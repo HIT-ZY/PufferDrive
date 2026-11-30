@@ -296,20 +296,22 @@ class DriveModelTests(unittest.TestCase):
             root = Path(directory)
             checkpoint = root / "model.pt"
             checkpoint.touch()
-            for kind in ("mlp", "lstm", "lstm_seq", "transformer"):
+            for kind in ("mlp", "lstm", "lstm_seq", "transformer", "moe_transformer"):
                 seen = []
 
                 def run_stage(options, config, ids, report, mode, *args):
                     seen.append(mode)
                     self.assertEqual(config["policy_name"], "DriveMLP" if kind == "mlp" else "Drive")
                     self.assertEqual(config["train"]["use_rnn"], kind == "lstm")
-                    if kind in ("lstm_seq", "transformer"):
+                    if kind in ("lstm_seq", "transformer", "moe_transformer"):
                         self.assertTrue(config["train"]["use_sequence"])
                         self.assertEqual(config["train"]["sequence_length"], 4)
                         self.assertEqual(config["train"]["sequence_chunks"], 3)
-                    if kind == "transformer":
+                    if kind in ("transformer", "moe_transformer"):
                         self.assertEqual(config["transformer"],
                                          dict(num_layers=2, num_heads=8, dim_feedforward=96))
+                    if kind == "moe_transformer":
+                        self.assertEqual(config["train"]["moe"], dict(num_experts=3, top_k=1))
                     row = {"scenario_id": ids[0], "rollout": 0}
                     if mode == "wosac":
                         row.update({key: 0.5 for key in evaluation.WOSAC_METRICS})
@@ -331,7 +333,8 @@ class DriveModelTests(unittest.TestCase):
                         "--sequence-length", "4",
                         "--sequence-chunks", "3",
                         *(["--transformer.num-layers", "2", "--transformer.num-heads", "8",
-                           "--transformer.dim-feedforward", "96"] if kind == "transformer" else []),
+                           "--transformer.dim-feedforward", "96"] if kind in ("transformer", "moe_transformer") else []),
+                        *(["--moe.num-experts", "3"] if kind == "moe_transformer" else []),
                         "--output-dir", str(root / kind), "--num-maps", "1",
                         "--sanity-rollouts", "1", "--sanity-maps", evaluation.SANITY_MAPS[0],
                     ])
@@ -341,15 +344,18 @@ class DriveModelTests(unittest.TestCase):
                 self.assertEqual(report["settings"]["model_type"], kind)
                 self.assertEqual(report["settings"]["rnn_name"],
                                  {"lstm": "Recurrent", "lstm_seq": "RecurrentSequence",
-                                  "transformer": "TransformerSequence", "mlp": None}[kind])
-                if kind in ("lstm_seq", "transformer"):
+                                  "transformer": "TransformerSequence", "moe_transformer": "MoETransformer",
+                                  "mlp": None}[kind])
+                if kind in ("lstm_seq", "transformer", "moe_transformer"):
                     self.assertEqual(report["settings"]["sequence_length"], 4)
                     self.assertEqual(report["settings"]["sequence_chunks"], 3)
-                if kind == "transformer":
+                if kind in ("transformer", "moe_transformer"):
                     self.assertEqual(report["settings"]["transformer"],
                                      dict(num_layers=2, num_heads=8, dim_feedforward=96, hidden_size=256))
                     self.assertIn("no cross-call recurrent state or KV cache", report["settings"]["state_handling"])
                     self.assertIsNone(report["settings"]["lstm_reset"])
+                if kind == "moe_transformer":
+                    self.assertEqual(report["settings"]["moe"], dict(num_experts=3, top_k=1))
 
     def test_evaluation_rejects_conflicting_selectors(self):
         evaluation = evaluation_module()

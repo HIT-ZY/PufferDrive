@@ -143,16 +143,17 @@ from zero state for each window and use only its final output. Callers retain
 observation history, never a recurrent hidden state.
 
 ```bash
-puffer train puffer_drive --model-type lstm_seq --sequence-length 32
-python scripts/evaluate_test.py --checkpoint /path/to/model.pt --model-type lstm_seq --sequence-length 32
-puffer eval puffer_drive --load-model-path /path/to/model.pt --model-type lstm_seq --sequence-length 32
+puffer train puffer_drive --model-type lstm_seq --sequence-length 8
+python scripts/evaluate_test.py --checkpoint /path/to/model.pt --model-type lstm_seq --sequence-length 8
+puffer eval puffer_drive --load-model-path /path/to/model.pt --model-type lstm_seq --sequence-length 8
 ```
 
-N defaults to 32 and is independent of `train.rollout_horizon`. Short histories
+N defaults to 8 and is independent of `train.rollout_horizon`. Short histories
 repeat the first observation on the left. Each vehicle's history resets on
 termination/truncation; environment resets and map changes also clear history.
 History survives rollout-batch boundaries and optimizer updates. Use the same
 model selector and N when loading a weight-only checkpoint for evaluation.
+For older checkpoints trained with a 32-frame window, pass `--sequence-length 32`.
 
 Set `--sequence-chunks` independently of N in training and all evaluation entrypoints:
 
@@ -185,9 +186,9 @@ still occupy memory. The original `lstm` and both feedforward modes are unchange
 `transformer` uses the same observation windows and PPO chunking as `lstm_seq`:
 
 ```bash
-puffer train puffer_drive --model-type transformer --sequence-length 32 --sequence-chunks 4
-python scripts/evaluate_test.py --checkpoint /path/to/model.pt --model-type transformer --sequence-length 32 --sequence-chunks 4
-puffer eval puffer_drive --load-model-path /path/to/model.pt --model-type transformer --sequence-length 32 --sequence-chunks 4
+puffer train puffer_drive --model-type transformer --sequence-length 8 --sequence-chunks 4
+python scripts/evaluate_test.py --checkpoint /path/to/model.pt --model-type transformer --sequence-length 8 --sequence-chunks 4
+puffer eval puffer_drive --load-model-path /path/to/model.pt --model-type transformer --sequence-length 8 --sequence-chunks 4
 ```
 
 The model applies the shared Drive encoder to each frame, adds fixed sinusoidal
@@ -224,6 +225,28 @@ these settings. Logs, `trainer_state.pt` and evaluation reports record the model
 window/chunk settings and Transformer dimensions; model `.pt` files remain plain
 state dictionaries. Full-window recomputation increases work, and attention
 memory grows with N; this model does not guarantee better results or speed.
+
+### Sparse MoETransformer
+
+`--model-type moe_transformer` selects a window Transformer with a top-1
+mixture of experts in each feedforward block. Each token represents one
+agent at one time step. The router selects one expert per token and scales
+its output by that expert's softmax probability. All tokens reach their
+selected expert. Each expert uses the configured Transformer feedforward
+width and GELU. The attention, window, actor and value heads follow the
+fixed-window Transformer described above.
+
+```bash
+puffer train puffer_drive --model-type moe_transformer --moe.num-experts 4 --sequence-length 8
+python scripts/evaluate_test.py --checkpoint /path/to/moe_model.pt --model-type moe_transformer --moe.num-experts 4 --sequence-length 8 --output-dir ./results/moe_transformer
+```
+
+The default is four experts per layer. Supply the training expert count,
+Transformer dimensions and window length when evaluating a checkpoint.
+Training uses the existing PPO objective. Logs report the fraction of PPO
+window tokens routed to each expert since the last log, summed across workers
+before normalization (for example, `moe/layer_0/expert_0_fraction`).
+Checkpoint metadata and the test report record `num_experts` and `top_k`.
 
 ## Visualizer
 

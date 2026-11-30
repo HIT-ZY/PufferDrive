@@ -80,7 +80,7 @@ class SequenceTests(unittest.TestCase):
             self.assertEqual(config["train"]["sequence_chunks"], 0)
             self.assertEqual(config["train"]["rollout_horizon"], 32)
             with patch.object(sys, "argv", ["puffer", "--model-type", self.model_type]):
-                self.assertEqual(training.load_config("puffer_drive")["sequence_length"], 32)
+                self.assertEqual(training.load_config("puffer_drive")["sequence_length"], 8)
             for bad in (0, -1, 1.5, True):
                 with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "positive integer"):
                     self.config(selector, bad)
@@ -259,8 +259,12 @@ class SequenceTests(unittest.TestCase):
                     torch.testing.assert_close(new_values, values)
                     torch.testing.assert_close(ratios, ratio)
                     for (name, param), (_, expected) in zip(model.named_parameters(), reference.named_parameters()):
+                        if self.model_type == "moe_transformer" and expected.grad is None:
+                            self.assertIsNone(param.grad, name)
+                            continue
                         self.assertIsNotNone(param.grad, name)
-                        self.assertGreater(param.grad.abs().sum().item(), 0, name)
+                        if self.model_type != "moe_transformer" or ".experts." not in name:
+                            self.assertGreater(param.grad.abs().sum().item(), 0, name)
                         torch.testing.assert_close(param.grad, expected.grad, atol=2e-6, rtol=2e-4, msg=name)
 
     def test_continuous_inference_chunks_preserve_order_and_outputs(self):
@@ -331,8 +335,10 @@ class SequenceTests(unittest.TestCase):
                 state = torch.load(next(Path(directory).rglob("trainer_state.pt")), weights_only=True)
                 self.assertEqual((state["model_type"], state["sequence_length"]), (self.model_type, 4))
                 self.assertEqual(state["sequence_chunks"], 2)
-                if self.model_type == "transformer":
+                if self.model_type in ("transformer", "moe_transformer"):
                     self.assertEqual(state["transformer"], config["transformer"])
+                if self.model_type == "moe_transformer":
+                    self.assertEqual(state["moe"], config["moe"])
 
     def test_all_inference_entrypoints_use_the_same_windows(self):
         with policy_modules() as (models, selector):

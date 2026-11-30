@@ -240,6 +240,7 @@ class PuffeRL:
         self.stats = defaultdict(list)
         self.last_stats = defaultdict(list)
         self.losses = {}
+        self.expert_usage = []
 
         # Dashboard
         self.model_size = sum(p.numel() for p in policy.parameters() if p.requires_grad)
@@ -546,7 +547,13 @@ class PuffeRL:
         logs = None
         self.epoch += 1
         done_training = self.global_step >= config["total_timesteps"]
-        if done_training or self.global_step == 0 or time.time() > self.last_log_time + 0.25:
+        should_log = done_training or self.global_step == 0 or time.time() > self.last_log_time + 0.25
+        if torch.distributed.is_initialized():
+            # Logging reduces counters across ranks, so all workers must enter it together.
+            log_flag = torch.tensor(should_log, device=device)
+            torch.distributed.broadcast(log_flag, src=0)
+            should_log = log_flag.item()
+        if should_log:
             logs = self.mean_and_log()
             self.losses = losses
             self.print_dashboard()
@@ -558,6 +565,10 @@ class PuffeRL:
         if self.epoch % config["checkpoint_interval"] == 0 or done_training:
             self.save_checkpoint()
             self.msg = f"Checkpoint saved at update {self.epoch}"
+
+        # The rank that wrote the checkpoint also owns evaluation and its logger.
+        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+            return
 
         if (self.epoch - 1) % self.config["eval"]["eval_interval"] == 0 or done_training:
             human_replay_eval = self.config["eval"]["human_replay_eval"]
@@ -615,15 +626,25 @@ class PuffeRL:
             logs.update(model_type=config.get("model_type") or "lstm_seq",
                         sequence_length=config["sequence_length"],
                         sequence_chunks=config.get("sequence_chunks", 0))
-            if config.get("model_type") == "transformer":
+            if config.get("model_type") in ("transformer", "moe_transformer"):
                 logs.update({f"transformer/{k}": v for k, v in config["transformer"].items()})
+            if config.get("model_type") == "moe_transformer":
+                logs.update({f"moe/{k}": v for k, v in config["moe"].items()})
+                policy = getattr(self.uncompiled_policy, "module", self.uncompiled_policy)
+                counts = policy.take_routing_counts()
+                if torch.distributed.is_initialized():
+                    torch.distributed.all_reduce(counts)
+                counts = counts.tolist()
+                if sum(counts[0]):
+                    self.expert_usage = []
+                    for layer, row in enumerate(counts):
+                        total = sum(row)
+                        fractions = [n / total for n in row]
+                        self.expert_usage.append(fractions)
+                        logs.update({f"moe/layer_{layer}/expert_{i}_fraction": f for i, f in enumerate(fractions)})
 
-        if torch.distributed.is_initialized():
-            if torch.distributed.get_rank() != 0:
-                self.logger.log(logs, agent_steps)
-                return logs
-            else:
-                return None
+        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+            return None
 
         self.logger.log(logs, agent_steps)
         return logs
@@ -632,6 +653,8 @@ class PuffeRL:
         self.vecenv.close()
         self.utilization.stop()
         model_path = self.save_checkpoint()
+        if model_path is None:  # Only rank zero writes the checkpoint.
+            return None
         run_id = self.logger.run_id
         path = os.path.join(self.config["data_dir"], f"{self.config['env']}_{run_id}.pt")
         shutil.copy(model_path, path)
@@ -665,8 +688,10 @@ class PuffeRL:
         if self.config.get("use_sequence", False):
             state.update(model_type=self.config.get("model_type") or "lstm_seq", sequence_length=self.config["sequence_length"],
                          sequence_chunks=self.config.get("sequence_chunks", 0))
-            if self.config.get("model_type") == "transformer":
+            if self.config.get("model_type") in ("transformer", "moe_transformer"):
                 state["transformer"] = dict(self.config["transformer"])
+            if self.config.get("model_type") == "moe_transformer":
+                state["moe"] = dict(self.config["moe"])
         state_path = os.path.join(path, "trainer_state.pt")
         torch.save(state, state_path + ".tmp")
         os.rename(state_path + ".tmp", state_path)
@@ -712,9 +737,13 @@ class PuffeRL:
         if config.get("use_sequence", False):
             s.add_row(f"{c2}Model", f"{b2}{config.get('model_type') or 'lstm_seq'} (N={config['sequence_length']})")
             s.add_row(f"{c2}Seq chunks", f"{b2}{config.get('sequence_chunks', 0) or 'auto'}")
-            if config.get("model_type") == "transformer":
+            if config.get("model_type") in ("transformer", "moe_transformer"):
                 for name, value in config["transformer"].items():
                     s.add_row(f"{c2}{name}", f"{b2}{value}")
+            if config.get("model_type") == "moe_transformer":
+                s.add_row(f"{c2}Experts (top-1)", f"{b2}{config['moe']['num_experts']}")
+                for layer, usage in enumerate(self.expert_usage):
+                    s.add_row(f"{c2}Layer {layer} usage", " ".join(f"{fraction:.1%}" for fraction in usage))
         s.add_row(f"{c2}Params", abbreviate(self.model_size, b2, c2))
         s.add_row(f"{c2}Steps", abbreviate(agent_steps, b2, c2))
         s.add_row(f"{c2}SPS", abbreviate(sps, b2, c2))
@@ -1055,7 +1084,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         args["train"]["device"] = torch.cuda.current_device()
         torch.distributed.init_process_group(backend="nccl", world_size=world_size)
         policy = policy.to(local_rank)
-        model = torch.nn.parallel.DistributedDataParallel(policy, device_ids=[local_rank], output_device=local_rank)
+        sparse_experts = args.get("model_type") == "moe_transformer"
+        model = torch.nn.parallel.DistributedDataParallel(
+            policy, device_ids=[local_rank], output_device=local_rank,
+            find_unused_parameters=sparse_experts, broadcast_buffers=not sparse_experts,
+        )
         if hasattr(policy, "lstm"):
             # model.lstm = policy.lstm
             model.hidden_size = policy.hidden_size
@@ -1063,10 +1096,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         model.forward_eval = policy.forward_eval
         policy = model.to(local_rank)
 
-    if args["neptune"]:
-        logger = NeptuneLogger(args)
-    elif args["wandb"]:
-        logger = WandbLogger(args)
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        if args["neptune"]:
+            logger = NeptuneLogger(args)
+        elif args["wandb"]:
+            logger = WandbLogger(args)
 
     train_config = dict(**args["train"], env=env_name, eval=args.get("eval", {}))
     pufferl = PuffeRL(train_config, vecenv, policy, logger, full_args=args)
@@ -1099,7 +1133,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
     pufferl.print_dashboard()
     model_path = pufferl.close()
-    pufferl.logger.close(model_path)
+    if model_path is not None:
+        pufferl.logger.close(model_path)
     return all_logs
 
 
@@ -1475,8 +1510,8 @@ def load_config(env_name, config_dir=None):
     )
     parser.add_argument("--load-model-path", type=str, default=None, help="Path to a pretrained checkpoint")
     parser.add_argument(
-        "--model-type", choices=("mlp", "lstm", "lstm_seq", "transformer"), default=None,
-        help="Drive architecture: MLP, stateful LSTM, window LSTM or Transformer; overrides policy-name/rnn-name",
+        "--model-type", choices=("mlp", "lstm", "lstm_seq", "transformer", "moe_transformer"), default=None,
+        help="Drive policy architecture (moe_transformer uses top-1 experts in each Transformer layer)",
     )
     parser.add_argument(
         "--load-id", type=str, default=None, help="Kickstart/eval from from a finished Wandb/Neptune run"

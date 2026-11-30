@@ -63,12 +63,14 @@ def run_wosac_eval_in_subprocess(config, logger, global_step, full_args=None):
             for section in ("policy", "rnn"):
                 for key, value in (full_args or {}).get(section, {}).items():
                     cmd.extend([f"--{section}.{key.replace('_', '-')}", str(value)])
-            if config.get("model_type") == "transformer":
+            if config.get("model_type") in ("transformer", "moe_transformer"):
                 settings = (full_args or {}).get("transformer", config["transformer"])
                 for key in ("num_layers", "num_heads", "dim_feedforward"):
                     cmd.extend([f"--transformer.{key.replace('_', '-')}", str(settings[key])])
                 if "hidden_size" not in (full_args or {}).get("policy", {}):
                     cmd.extend(["--policy.hidden-size", str(config["transformer"]["hidden_size"])])
+            if config.get("model_type") == "moe_transformer":
+                cmd.extend(["--moe.num-experts", str(config["moe"]["num_experts"])])
             for key in ("action_type", "dynamics_model"):
                 if key in (full_args or {}).get("env", {}):
                     cmd.extend([f"--env.{key.replace('_', '-')}", str(full_args["env"][key])])

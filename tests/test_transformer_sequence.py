@@ -99,7 +99,7 @@ class TransformerSequenceTests(sequence_tests.SequenceTests):
             for name, value in policies["lstm"].items():
                 torch.testing.assert_close(policies["transformer"][name], value, atol=0, rtol=0)
             self.assertEqual(config["transformer"], dict(num_layers=1, num_heads=4, dim_feedforward=512))
-            self.assertEqual(config["sequence_length"], 32)
+            self.assertEqual(config["sequence_length"], 8)
             self.assertEqual(config["sequence_chunks"], 0)
             for name, module in model.transformer.named_modules():
                 if isinstance(module, torch.nn.LayerNorm):
@@ -203,21 +203,26 @@ class TransformerSequenceTests(sequence_tests.SequenceTests):
 
     def test_wosac_subprocess_transmits_nondefault_transformer_structure(self):
         with policy_modules() as (_, selector), tempfile.TemporaryDirectory() as directory:
-            config = self.config(selector, 8, chunks=5)
-            config["transformer"].update(num_layers=2, num_heads=2, dim_feedforward=24)
-            selector.apply_model_type(config)
-            config["train"].update(data_dir=directory, env="puffer_drive")
             utils = importlib.import_module("pufferlib.utils")
-            for full_args in (config, None):
-                with patch.object(utils.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="")) as run, \
-                     contextlib.redirect_stdout(io.StringIO()):
-                    utils.run_wosac_eval_in_subprocess(config["train"], SimpleNamespace(run_id="test"), 0, full_args)
-                command = run.call_args.args[0]
-                with patch.object(sys, "argv", ["puffer", *command[5:]]):
-                    child = training_functions(selector).load_config("puffer_drive")
-                self.assertEqual(child["model_type"], "transformer")
-                self.assertEqual(child["transformer"], config["transformer"])
-                self.assertEqual(child["policy"]["hidden_size"], 16)
+            for kind in ("transformer", "moe_transformer"):
+                config = self.config(selector, 8, chunks=5)
+                config["transformer"].update(num_layers=2, num_heads=2, dim_feedforward=24)
+                config["moe"] = dict(num_experts=3)
+                selector.apply_model_type(config, kind)
+                config["train"].update(data_dir=directory, env="puffer_drive")
+                for full_args in (config, None):
+                    with self.subTest(kind=kind, fallback=full_args is None), \
+                         patch.object(utils.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="")) as run, \
+                         contextlib.redirect_stdout(io.StringIO()):
+                        utils.run_wosac_eval_in_subprocess(config["train"], SimpleNamespace(run_id="test"), 0, full_args)
+                        command = run.call_args.args[0]
+                        with patch.object(sys, "argv", ["puffer", *command[5:]]):
+                            child = training_functions(selector).load_config("puffer_drive")
+                        self.assertEqual(child["model_type"], kind)
+                        self.assertEqual(child["transformer"], config["transformer"])
+                        self.assertEqual(child["policy"]["hidden_size"], 16)
+                        if kind == "moe_transformer":
+                            self.assertEqual(child["train"]["moe"], dict(num_experts=3, top_k=1))
 
     def test_training_logs_record_architecture(self):
         with policy_modules() as (_, selector):

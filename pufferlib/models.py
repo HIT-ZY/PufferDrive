@@ -6,6 +6,7 @@ import torch.nn as nn
 import pufferlib.emulation
 import pufferlib.pytorch
 import pufferlib.spaces
+from pufferlib.model_config import DEFAULT_SEQUENCE_LENGTH
 
 
 class Default(nn.Module):
@@ -204,7 +205,7 @@ class LSTMSequenceWrapper(LSTMWrapper):
     The cell is never used here and no hidden state is carried between calls.
     """
 
-    def __init__(self, env, policy, input_size=128, hidden_size=128, sequence_length=32):
+    def __init__(self, env, policy, input_size=128, hidden_size=128, sequence_length=DEFAULT_SEQUENCE_LENGTH):
         if isinstance(sequence_length, bool) or not isinstance(sequence_length, int) or sequence_length < 1:
             raise ValueError("sequence_length must be a positive integer")
         super().__init__(env, policy, input_size, hidden_size)
@@ -232,7 +233,8 @@ class LSTMSequenceWrapper(LSTMWrapper):
 class TransformerSequenceWrapper(nn.Module):
     """Bidirectional attention over a past-observation window, without cached state."""
 
-    def __init__(self, env, policy, sequence_length=32, num_layers=1, num_heads=4, dim_feedforward=512):
+    def __init__(self, env, policy, sequence_length=DEFAULT_SEQUENCE_LENGTH,
+                 num_layers=1, num_heads=4, dim_feedforward=512):
         super().__init__()
         from pufferlib.model_config import transformer_settings
 
@@ -305,6 +307,92 @@ class TransformerSequenceWrapper(nn.Module):
 
     def forward_eval(self, observations, state=None):
         return self.forward(observations, state)
+
+
+class Top1MoE(nn.Module):
+    """Route each token to one FFN and weight its output by its router probability."""
+
+    def __init__(self, linear1, linear2, num_experts):
+        super().__init__()
+        width, inner = linear1.in_features, linear1.out_features
+        self.router = nn.Linear(width, num_experts, bias=False)
+        nn.init.xavier_uniform_(self.router.weight)
+        self.experts = nn.ModuleList([nn.Sequential(linear1, nn.GELU(), linear2)])
+        for _ in range(1, num_experts):
+            first = nn.Linear(width, inner)
+            second = nn.Linear(inner, width)
+            for linear in (first, second):
+                nn.init.xavier_uniform_(linear.weight)
+                nn.init.zeros_(linear.bias)
+            self.experts.append(nn.Sequential(first, nn.GELU(), second))
+        self.register_buffer("token_counts", torch.zeros(num_experts, dtype=torch.long), persistent=False)
+
+    def forward(self, inputs):
+        tokens = inputs.reshape(-1, inputs.shape[-1])
+        if tokens.shape[0] == 0:
+            return inputs
+        logits = self.router(tokens)
+        if logits.dtype in (torch.float16, torch.bfloat16):
+            logits = logits.float()
+        gates, chosen = logits.softmax(dim=-1).max(dim=-1)
+        counts = torch.zeros_like(self.token_counts)
+        counts.scatter_add_(0, chosen, torch.ones_like(chosen))
+        if self.training and torch.is_grad_enabled():
+            self.token_counts.add_(counts)
+
+        restored = self._dispatch(tokens, chosen, counts)
+        return (restored * gates.to(restored.dtype).unsqueeze(-1)).reshape_as(inputs)
+
+    @torch.compiler.disable
+    def _dispatch(self, tokens, chosen, counts):
+        # Group once into unpadded expert batches. Which experts execute depends
+        # on data, so keep dispatch eager when the enclosing policy is compiled.
+        order = chosen.argsort()
+        batches = tokens.index_select(0, order).split(counts.tolist())
+        outputs = [expert(batch) for expert, batch in zip(self.experts, batches) if batch.size(0)]
+        grouped = torch.cat(outputs)
+        return torch.empty_like(grouped).index_copy_(0, order, grouped)
+
+
+class _MoETransformerEncoderLayer(nn.Module):
+    def __init__(self, layer, num_experts):
+        super().__init__()
+        self.self_attn = layer.self_attn
+        self.norm1 = layer.norm1
+        self.norm2 = layer.norm2
+        self.moe = Top1MoE(layer.linear1, layer.linear2, num_experts)
+
+    def forward(self, src, src_mask=None, src_key_padding_mask=None, is_causal=False):
+        # An explicit pre-norm block also keeps dense TransformerEncoderLayer's
+        # fused inference path from bypassing the router.
+        normed = self.norm1(src)
+        attn, _ = self.self_attn(normed, normed, normed, attn_mask=src_mask,
+                                 key_padding_mask=src_key_padding_mask, is_causal=is_causal,
+                                 need_weights=False)
+        hidden = src + attn
+        return hidden + self.moe(self.norm2(hidden))
+
+
+class MoETransformer(TransformerSequenceWrapper):
+    """Window Transformer with independent token-level top-1 experts in each layer."""
+
+    def __init__(self, env, policy, sequence_length=DEFAULT_SEQUENCE_LENGTH,
+                 num_layers=1, num_heads=4, dim_feedforward=512, num_experts=4):
+        from pufferlib.model_config import validate_num_experts
+
+        validate_num_experts(num_experts)
+        super().__init__(env, policy, sequence_length, num_layers, num_heads, dim_feedforward)
+        # Retain the initialized attention, norms and first FFN in every layer.
+        # With one expert the new architecture starts at the dense model's weights.
+        for index, layer in enumerate(self.transformer.layers):
+            self.transformer.layers[index] = _MoETransformerEncoderLayer(layer, num_experts)
+
+    def take_routing_counts(self):
+        """Return per-layer expert counts since the last call and reset the counters."""
+        counts = torch.stack([layer.moe.token_counts for layer in self.transformer.layers])
+        for layer in self.transformer.layers:
+            layer.moe.token_counts.zero_()
+        return counts
 
 
 class Convolutional(nn.Module):
